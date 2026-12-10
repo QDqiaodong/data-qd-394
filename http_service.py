@@ -19,6 +19,13 @@ from blocks import (
     validate_id,
 )
 from relocation import RelocationManager
+from archive import (
+    ArchiveCaptureStore,
+    ArchiveClient,
+    ArchiveCoordinator,
+    ArchiveLibrary,
+    ArchiveReadFailure,
+)
 
 
 class ExportStream:
@@ -149,6 +156,55 @@ class Capture:
             raise Conflict('reader compatibility check failed')
         return self._commit(lambda store: store.activate(generation, codec))
 
+    def fetch_block(self, block_id):
+        return self.store.fetch(block_id)
+
+    def archive_status(self, block_id):
+        raise KeyError(block_id)
+
+
+class ArchiveCaptureBackend(Capture):
+    """Capture running with --archive URL --pending-blocks N."""
+
+    def __init__(self, store, coordinator, readers=None):
+        super().__init__(store, readers or [])
+        self.coordinator = coordinator
+        # The store asks the coordinator to re-read verified archived blocks.
+        store.archived_fetcher = coordinator.fetch_archived
+
+    def capture_block(self, block_id, samples_hex):
+        receipt = super().capture_block(block_id, samples_hex)
+        # Delivery is asynchronous and never part of confirmation; kick the
+        # event-driven worker immediately (the dispatcher also rescans).
+        self.coordinator.submit(block_id)
+        self.coordinator.kick()
+        return receipt
+
+    def archive_status(self, block_id):
+        return self.store.archive_status(block_id)
+
+    def close_archive(self):
+        self.coordinator.close()
+
+
+class ArchiveServerBackend:
+    """Independent long-term archive process: archive --db PATH."""
+
+    def __init__(self, db_path):
+        self.library = ArchiveLibrary(db_path)
+
+    def status(self):
+        return {'mode': 'archive', 'blocks': self.library.count()}
+
+    def put_archive(self, block_id, body):
+        return self.library.put(block_id, body)
+
+    def get_archive(self, block_id):
+        return self.library.get(block_id)
+
+    def close(self):
+        pass
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -158,6 +214,9 @@ class Handler(BaseHTTPRequestHandler):
         self.respond()
 
     def do_POST(self):
+        self.respond()
+
+    def do_PUT(self):
         self.respond()
 
     def do_DELETE(self):
@@ -173,6 +232,8 @@ class Handler(BaseHTTPRequestHandler):
             code, data = 507, {'error': str(problem)}
         except Conflict as problem:
             code, data = 409, {'error': str(problem)}
+        except ArchiveReadFailure as problem:
+            code, data = 503, {'error': str(problem)}
         except (ValueError, RecursionError) as problem:
             code, data = 400, {'error': str(problem)}
         except sqlite3.Error:
@@ -217,6 +278,16 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         backend = self.server.backend
         path = self.path
+        if isinstance(backend, ArchiveServerBackend):
+            if self.command == 'GET' and path == '/status':
+                return backend.status()
+            if path.startswith('/archive/'):
+                block_id = path.removeprefix('/archive/')
+                if self.command == 'PUT':
+                    return backend.put_archive(block_id, self.body(max_size=65536))
+                if self.command == 'GET':
+                    return backend.get_archive(block_id)
+            raise KeyError(path)
         if isinstance(backend, Reader):
             if self.command == 'GET' and path == '/capabilities':
                 return backend.capabilities()
@@ -231,10 +302,12 @@ class Handler(BaseHTTPRequestHandler):
                 return backend.relocation_status()
             if self.command == 'POST' and path == '/relocate':
                 return backend.relocate(self.body())
+            if self.command == 'GET' and path.startswith('/archive-status/'):
+                return backend.archive_status(path.removeprefix('/archive-status/'))
             if self.command == 'GET' and path.startswith('/export/'):
                 return backend.begin_export(path.removeprefix('/export/'))
             if self.command == 'GET' and path.startswith('/block/'):
-                return backend.store.fetch(path.removeprefix('/block/'))
+                return backend.fetch_block(path.removeprefix('/block/'))
             if self.command == 'POST' and path == '/activate':
                 return backend.activate(self.body())
             if self.command == 'POST' and path.startswith('/review/'):
@@ -257,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('capture', 'reader'))
+    parser.add_argument('mode', choices=('capture', 'reader', 'archive'))
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--db')
@@ -271,12 +344,34 @@ def main():
                         help='enable scrolling mode retaining the most recent W blocks')
     parser.add_argument('--pool-blocks', type=int, default=None,
                         help='scrolling mode capacity C shared by the window and open reviews')
+    parser.add_argument('--archive', default=None,
+                        help='long-term archive base URL, e.g. http://127.0.0.1:8090')
+    parser.add_argument('--pending-blocks', type=int, default=None,
+                        help='archive handoff local slot count N (1 <= N <= 64)')
     args = parser.parse_args()
-    if args.mode == 'capture':
+    if args.mode == 'archive':
+        if not args.db:
+            parser.error('archive needs --db')
+        backend = ArchiveServerBackend(args.db)
+    elif args.mode == 'capture':
         if not args.db:
             parser.error('capture needs --db')
-        rolling = args.window_blocks is not None or args.pool_blocks is not None
-        if rolling:
+        archive_mode = args.archive is not None or args.pending_blocks is not None
+        if archive_mode:
+            if args.archive is None or args.pending_blocks is None:
+                parser.error('--archive and --pending-blocks must be provided together')
+            if not 1 <= args.pending_blocks <= 64:
+                parser.error('--pending-blocks must satisfy 1 <= N <= 64')
+            if args.window_blocks is not None or args.pool_blocks is not None:
+                parser.error('archive handoff mode cannot combine with scrolling windows')
+            if args.relocate_to:
+                parser.error('archive handoff mode cannot combine with relocation')
+            store = ArchiveCaptureStore(args.db, args.archive, args.pending_blocks)
+            coordinator = ArchiveCoordinator(store, ArchiveClient(store.archive_url))
+            coordinator.start()
+            backend = ArchiveCaptureBackend(store, coordinator, args.readers)
+        elif args.window_blocks is not None or args.pool_blocks is not None:
+            rolling = True
             if args.window_blocks is None or args.pool_blocks is None:
                 parser.error('scrolling mode needs both --window-blocks and --pool-blocks')
             if not 1 <= args.window_blocks <= 1024:
@@ -289,23 +384,32 @@ def main():
             # previously opened with a different configuration.
             store = RollingStore(args.db, args.window_blocks, args.pool_blocks)
             relocation = None
+            backend = Capture(store, args.readers, relocation)
         elif args.relocate_to:
             # The manager must perform recovery before opening --db, so a
             # removed old volume cannot make the restart fail or create an
             # empty replacement library.
             relocation = RelocationManager(args.db, args.relocate_to)
             store = relocation.bootstrap()
+            backend = Capture(store, args.readers, relocation)
         else:
             relocation = None
             store = Store(args.db)
-        backend = Capture(store, args.readers, relocation)
+            backend = Capture(store, args.readers, relocation)
     else:
         if not args.source or not args.state:
             parser.error('reader needs --source and --state')
         backend = Reader(args.source, args.state, args.ready)
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            close = getattr(backend, 'close_archive', None) or getattr(backend, 'close', None)
+            if callable(close):
+                close()
 
 
 if __name__ == '__main__':

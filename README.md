@@ -129,3 +129,94 @@ the paused export line by line:
 ```sh
 python3 -B rolling_acceptance.py
 ```
+
+## Long-term archive handoff with bounded local slots
+
+A small field station can hand confirmed waveforms to an independent long-term
+archive while keeping only a bounded number of unproven blocks on disk. The
+capture is enabled with both flags (N satisfies `1 ≤ N ≤ 64`):
+
+```sh
+python3 -B http_service.py capture \
+  --db /var/lib/waveform/station/blocks.sqlite \
+  --archive http://archive-box:8090 \
+  --pending-blocks 2 \
+  --bind 0.0.0.0 --port 8080
+```
+
+The archive runs as its own process with its own durable library:
+
+```sh
+python3 -B http_service.py archive \
+  --db /var/lib/waveform/archive/archive.sqlite \
+  --bind 0.0.0.0 --port 8090
+```
+
+All persistent capture data lives under the parent directory of `--db` (SQLite
+WAL plus its `-wal`/`-shm` files). The `--archive` URL and N are recorded in the
+library: an empty library opens with the given configuration, and a restart
+with the identical configuration recovers every confirmed block, receipt and
+slot state; a different configuration is rejected. Archive mode cannot combine
+with `--window-blocks/--pool-blocks` scrolling or `--relocate-to`. Omitting
+`--archive` and `--pending-blocks` keeps the original capture/reader/relocation
+interface and the Compose deployment unchanged.
+
+The archive exposes `PUT /archive/{id}` accepting exactly the block object that
+the original `GET /block/{id}` returns (`generation`, `codec`, hex `data`,
+original byte `size`, SHA-256 `checksum`). It decodes the waveform and verifies
+size and digest before writing; malformed encoding, length or digest return
+400. After the durable commit it returns 200 with the same block object. An
+identical resend returns the same result; the same id with different content or
+a different write receipt returns 409. `GET /archive/{id}` returns the durable
+block and 404 for an unknown id.
+
+The station's `POST /block/{id}` confirms locally with the original encoding
+and writer generation and never waits for the archive. Every confirmed block
+without a matching durable archive proof occupies one of the N local slots;
+when all N slots are occupied, or after 4096 distinct block ids have been
+confirmed, a *new* id returns 507 and is not stored. A same-waveform retry of
+any confirmed id always returns its original receipt, and a different waveform
+returns 409 — even when the archive is offline or the block's slot has already
+been released. Delivery runs concurrently per block, so one request that is
+slow or stuck (archive stored the block but withheld the reply) never blocks
+other blocks; timeouts and transport errors retry with backoff, and a 409
+same-id mismatch pins the slot permanently rather than releasing it.
+
+```sh
+curl -sS http://station:8080/archive-status/a
+# 200 {"state":"local"}      # confirmed, no matching durable proof yet
+# 200 {"state":"archived"}   # matching proof observed; slot released, also after restart
+# 404 for an unknown id
+```
+
+Only a 200 response whose block verifies against the confirmed receipt
+(generation, codec, size and checksum) transitions a block to `archived`; at
+that moment the local waveform BLOB is reclaimed atomically (the receipt and
+digest metadata remain). `GET /block/{id}` and the reader's
+`GET /samples/{id}` serve `local` blocks from the station library even while
+the archive is unreachable. `archived` blocks are always delivered from the
+durable archive and re-verified against the confirmation; archive outage, a
+missing block, or differing content/receipt yields 503, while unknown block ids
+still yield 404. A block the archive already durably stored but whose proof
+reply was lost is reconciled by the idempotent PUT on the next delivery pass
+(and across a forced restart).
+
+The repository includes a black-box operational rehearsal that uses real
+subprocesses and a file-gated archive: N=2 with `a` durably stored but its
+PUT reply withheld while `b` turns `archived` within two seconds and `a` stays
+`local`; SIGKILLs both ends and reopens the capture with the archive
+disconnected (reader reads `a`, `b` returns 503, both retries keep their
+receipts, one new id succeeds and the next gets 507); restores the archive on
+the same library and verifies `a`/`b`/the new block waveforms and
+generations plus the 400/200/409/404 protocol; seeds an archive `conflict`
+with different content and verifies the station's `conflict` stays readable
+and keeps occupying a slot; then stores 640 distinct 4,096-byte
+incompressible raw blocks while `conflict` is pinned, asserting the capture
+data directory totals at most 2 MiB after every success receipt (observed
+peak around 204 KiB) and verifying every archive read, retry receipt and
+reader read:
+
+```sh
+python3 -B archive_acceptance.py
+python3 -B -m unittest -v test_archive.py
+```
