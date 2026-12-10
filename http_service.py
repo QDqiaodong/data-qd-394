@@ -3,13 +3,43 @@
 import argparse
 import json
 import sqlite3
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from blocks import Conflict, FORMATS, Store, decode, validate_id
+from blocks import (
+    Conflict,
+    FORMATS,
+    CapacityExceeded,
+    RollingStore,
+    Store,
+    decode,
+    validate_id,
+)
 from relocation import RelocationManager
+
+
+class ExportStream:
+    """A frozen NDJSON review export streamed after its headers are sent."""
+
+    def __init__(self, review_id, payload, on_done):
+        self.review_id = review_id
+        self.content_type = 'application/x-ndjson; charset=utf-8'
+        self._payload = payload
+        self._on_done = on_done
+
+    def send(self, write):
+        # The response headers are already committed, so a closed review or a
+        # reused block ID can no longer affect delivery: write the complete
+        # frozen snapshot in chunks.
+        view = memoryview(self._payload)
+        for offset in range(0, len(view), 65536):
+            write(view[offset:offset + 65536])
+
+    def finish(self):
+        self._on_done(self.review_id)
 
 
 def request(address, path, body=None, timeout=4):
@@ -44,6 +74,13 @@ class Capture:
         self._store = store
         self.readers = readers
         self.relocation = relocation
+        self.rolling = isinstance(store, RollingStore)
+        # Only one in-flight download per review set, and one download at a
+        # time overall.  The snapshot is taken and the review's pool-C
+        # reference is independent of this registry: closing the review never
+        # interrupts a download whose headers were already sent.
+        self._export_lock = threading.Lock()
+        self._active_exports = set()
 
     @property
     def store(self):
@@ -65,6 +102,32 @@ class Capture:
         except ValueError as error:
             raise ValueError('expected hex samples') from error
         return self._commit(lambda store: store.capture(block_id, samples))
+
+    def open_review(self, review_id, message):
+        return self._commit(lambda store: store.open_review(review_id, message))
+
+    def review_block(self, review_id, block_id):
+        return self.store.review_fetch(review_id, block_id)
+
+    def close_review(self, review_id):
+        return self._commit(lambda store: store.close_review(review_id))
+
+    def begin_export(self, review_id):
+        """Reserve the single global download slot and snapshot the review."""
+        with self._export_lock:
+            # Only one download at a time, regardless of which review it
+            # serves; any concurrent request gets 409 before headers are sent.
+            if self._active_exports:
+                raise Conflict('another review download is already in progress')
+            # Snapshot while holding the slot reservation so the review's
+            # frozen bytes are fixed before the success headers are sent.
+            payload = self.store.export_review(review_id)
+            self._active_exports.add(review_id)
+        return ExportStream(review_id, payload, self.end_export)
+
+    def end_export(self, review_id):
+        with self._export_lock:
+            self._active_exports.discard(review_id)
 
     def relocate(self, message):
         if self.relocation is None:
@@ -97,12 +160,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.respond()
 
+    def do_DELETE(self):
+        self.respond()
+
     def respond(self):
         try:
             data = self.route()
             code = 200
         except KeyError:
             code, data = 404, {'error': 'capture or endpoint not found'}
+        except CapacityExceeded as problem:
+            code, data = 507, {'error': str(problem)}
         except Conflict as problem:
             code, data = 409, {'error': str(problem)}
         except (ValueError, RecursionError) as problem:
@@ -114,6 +182,22 @@ class Handler(BaseHTTPRequestHandler):
             if hasattr(problem, 'close'):
                 problem.close()
             data = {'error': 'upstream block not found' if code == 404 else 'upstream unavailable'}
+        if isinstance(data, ExportStream):
+            stream = data
+            body = stream._payload
+            self.send_response(code)
+            self.send_header('Content-Type', stream.content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            try:
+                stream.send(self.wfile.write)
+            except (BrokenPipeError, ConnectionResetError):
+                # The downloader may pause or disconnect; the frozen snapshot
+                # stays valid for a fresh request once the slot is released.
+                pass
+            finally:
+                stream.finish()
+            return
         body = json.dumps(data).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
@@ -121,9 +205,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def body(self):
+    def body(self, max_size=10000):
         size = int(self.headers.get('Content-Length', 0))
-        if not 1 <= size <= 10000:
+        if not 1 <= size <= max_size:
             raise ValueError('invalid request size')
         obj = json.loads(self.rfile.read(size))
         if not isinstance(obj, dict):
@@ -147,10 +231,22 @@ class Handler(BaseHTTPRequestHandler):
                 return backend.relocation_status()
             if self.command == 'POST' and path == '/relocate':
                 return backend.relocate(self.body())
+            if self.command == 'GET' and path.startswith('/export/'):
+                return backend.begin_export(path.removeprefix('/export/'))
             if self.command == 'GET' and path.startswith('/block/'):
                 return backend.store.fetch(path.removeprefix('/block/'))
             if self.command == 'POST' and path == '/activate':
                 return backend.activate(self.body())
+            if self.command == 'POST' and path.startswith('/review/'):
+                suffix = path.removeprefix('/review/')
+                return backend.open_review(suffix, self.body(max_size=65536))
+            if self.command == 'DELETE' and path.startswith('/review/'):
+                return backend.close_review(path.removeprefix('/review/'))
+            if self.command == 'GET' and path.startswith('/review/'):
+                review_id, _, block_id = path.removeprefix('/review/').partition('/')
+                if not block_id:
+                    raise KeyError(path)
+                return backend.review_block(review_id, block_id)
             if self.command == 'POST' and path.startswith('/block/'):
                 payload = self.body()
                 return backend.capture_block(
@@ -171,18 +267,36 @@ def main():
     parser.add_argument('--source')
     parser.add_argument('--state')
     parser.add_argument('--ready', action='store_true')
+    parser.add_argument('--window-blocks', type=int, default=None,
+                        help='enable scrolling mode retaining the most recent W blocks')
+    parser.add_argument('--pool-blocks', type=int, default=None,
+                        help='scrolling mode capacity C shared by the window and open reviews')
     args = parser.parse_args()
     if args.mode == 'capture':
         if not args.db:
             parser.error('capture needs --db')
-        relocation = None
-        if args.relocate_to:
+        rolling = args.window_blocks is not None or args.pool_blocks is not None
+        if rolling:
+            if args.window_blocks is None or args.pool_blocks is None:
+                parser.error('scrolling mode needs both --window-blocks and --pool-blocks')
+            if not 1 <= args.window_blocks <= 1024:
+                parser.error('--window-blocks must satisfy 1 <= W <= 1024')
+            if not args.window_blocks <= args.pool_blocks <= 1026:
+                parser.error('--pool-blocks must satisfy W <= C <= 1026')
+            if args.relocate_to:
+                parser.error('scrolling mode runs on a single volume and cannot relocate')
+            # RollingStore itself revalidates the pair and rejects a library
+            # previously opened with a different configuration.
+            store = RollingStore(args.db, args.window_blocks, args.pool_blocks)
+            relocation = None
+        elif args.relocate_to:
             # The manager must perform recovery before opening --db, so a
             # removed old volume cannot make the restart fail or create an
             # empty replacement library.
             relocation = RelocationManager(args.db, args.relocate_to)
             store = relocation.bootstrap()
         else:
+            relocation = None
             store = Store(args.db)
         backend = Capture(store, args.readers, relocation)
     else:
