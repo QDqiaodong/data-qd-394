@@ -15,8 +15,8 @@ class Conflict(ValueError):
 
 
 def validate_id(block_id):
-    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,40}', block_id):
-        raise ValueError('invalid block ID')
+    if not isinstance(block_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,40}', block_id):
+        raise ValueError('invalid block or relocation ID')
 
 
 def validate_samples(data):
@@ -58,6 +58,12 @@ class Store:
                 CREATE TABLE IF NOT EXISTS blocks (
                     id TEXT PRIMARY KEY, generation INTEGER, codec TEXT, data BLOB, size INTEGER, checksum TEXT
                 );
+                CREATE TABLE IF NOT EXISTS relocations (
+                    id TEXT PRIMARY KEY,
+                    phase TEXT NOT NULL CHECK (phase IN ('moving', 'moved')),
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                );
             ''')
 
     def connect(self):
@@ -79,6 +85,33 @@ class Store:
     def status(self):
         with closing(self.connect()) as db:
             return self.setting(db)
+
+    def get_relocation(self):
+        with closing(self.connect()) as db:
+            row = db.execute(
+                'SELECT id, phase FROM relocations ORDER BY rowid LIMIT 1'
+            ).fetchone()
+        return None if row is None else {'id': row[0], 'phase': row[1]}
+
+    def insert_relocation(self, relocation_id):
+        validate_id(relocation_id)
+        with self.writer() as db:
+            db.execute("INSERT INTO relocations (id, phase) VALUES (?, 'moving')", (relocation_id,))
+        return {'id': relocation_id, 'phase': 'moving'}
+
+    def set_relocation_phase(self, relocation_id, phase):
+        if phase not in ('moving', 'moved'):
+            raise ValueError('invalid relocation phase')
+        with self.writer() as db:
+            cursor = db.execute(
+                '''UPDATE relocations
+                   SET phase = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                   WHERE id = ?''',
+                (phase, relocation_id),
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(relocation_id)
+        return {'id': relocation_id, 'phase': phase}
 
     def activate(self, expected, codec):
         if type(expected) is not int or codec not in FORMATS:

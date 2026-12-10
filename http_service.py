@@ -2,18 +2,20 @@
 
 import argparse
 import json
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from blocks import Conflict, FORMATS, Store, decode, validate_id
+from relocation import RelocationManager
 
 
-def request(address, path, body=None):
+def request(address, path, body=None, timeout=4):
     data = json.dumps(body).encode() if body is not None else None
     query = Request(f'http://{address}{path}', data=data, headers={'Content-Type': 'application/json'})
-    with urlopen(query, timeout=4) as response:
+    with urlopen(query, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -38,18 +40,51 @@ class Reader:
 
 
 class Capture:
-    def __init__(self, store, readers):
-        self.store = store
+    def __init__(self, store, readers, relocation=None):
+        self._store = store
         self.readers = readers
+        self.relocation = relocation
+
+    @property
+    def store(self):
+        if self.relocation is not None:
+            return self.relocation.active
+        return self._store
+
+    def _commit(self, operation):
+        if self.relocation is None:
+            return operation(self.store)
+        return self.relocation.commit_write(operation)
+
+    def capture_block(self, block_id, samples_hex):
+        validate_id(block_id)
+        if not isinstance(samples_hex, str):
+            raise ValueError('expected hex samples')
+        try:
+            samples = bytes.fromhex(samples_hex)
+        except ValueError as error:
+            raise ValueError('expected hex samples') from error
+        return self._commit(lambda store: store.capture(block_id, samples))
+
+    def relocate(self, message):
+        if self.relocation is None:
+            raise ValueError('relocation target was not configured')
+        return self.relocation.accept(message)
+
+    def relocation_status(self):
+        if self.relocation is None:
+            return {'phase': 'idle'}
+        return self.relocation.status()
 
     def activate(self, message):
         codec, generation = message.get('codec'), message.get('generation')
         if codec not in FORMATS or type(generation) is not int:
             raise ValueError('invalid format activation')
         if codec != 'raw' and (not self.readers or any(
-                codec not in request(reader, '/capabilities')['formats'] for reader in self.readers)):
+                codec not in request(reader, '/capabilities', timeout=60)['formats']
+                for reader in self.readers)):
             raise Conflict('reader compatibility check failed')
-        return self.store.activate(generation, codec)
+        return self._commit(lambda store: store.activate(generation, codec))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -72,6 +107,8 @@ class Handler(BaseHTTPRequestHandler):
             code, data = 409, {'error': str(problem)}
         except (ValueError, RecursionError) as problem:
             code, data = 400, {'error': str(problem)}
+        except sqlite3.Error:
+            code, data = 500, {'error': 'capture library is unavailable'}
         except (URLError, TimeoutError) as problem:
             code = 404 if getattr(problem, 'code', None) == 404 else 503
             if hasattr(problem, 'close'):
@@ -106,15 +143,19 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if self.command == 'GET' and path == '/status':
                 return backend.store.status()
+            if self.command == 'GET' and path == '/relocation':
+                return backend.relocation_status()
+            if self.command == 'POST' and path == '/relocate':
+                return backend.relocate(self.body())
             if self.command == 'GET' and path.startswith('/block/'):
                 return backend.store.fetch(path.removeprefix('/block/'))
             if self.command == 'POST' and path == '/activate':
                 return backend.activate(self.body())
             if self.command == 'POST' and path.startswith('/block/'):
-                samples = self.body().get('samples')
-                if not isinstance(samples, str):
-                    raise ValueError('expected hex samples')
-                return backend.store.capture(path.removeprefix('/block/'), bytes.fromhex(samples))
+                payload = self.body()
+                return backend.capture_block(
+                    path.removeprefix('/block/'), payload.get('samples')
+                )
         raise KeyError(path)
 
 
@@ -124,6 +165,8 @@ def main():
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--db')
+    parser.add_argument('--relocate-to', dest='relocate_to',
+                        help='library path on the independent new volume used by online relocation')
     parser.add_argument('--readers', nargs='*', default=[])
     parser.add_argument('--source')
     parser.add_argument('--state')
@@ -132,7 +175,16 @@ def main():
     if args.mode == 'capture':
         if not args.db:
             parser.error('capture needs --db')
-        backend = Capture(Store(args.db), args.readers)
+        relocation = None
+        if args.relocate_to:
+            # The manager must perform recovery before opening --db, so a
+            # removed old volume cannot make the restart fail or create an
+            # empty replacement library.
+            relocation = RelocationManager(args.db, args.relocate_to)
+            store = relocation.bootstrap()
+        else:
+            store = Store(args.db)
+        backend = Capture(store, args.readers, relocation)
     else:
         if not args.source or not args.state:
             parser.error('reader needs --source and --state')
