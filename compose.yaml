@@ -1,0 +1,28 @@
+x-default: &default
+  image: ${WAVEFORM_IMAGE:-solo-lite-verifier:20261126-v3}
+  pull_policy: never
+  read_only: true
+  init: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /project
+  volumes: [.:/project:ro]
+  networks: [local]
+  entrypoint: [python3, -B]
+services:
+  capture:
+    <<: *default
+    command: [http_service.py, capture, --db, /tmp/blocks.sqlite, --bind, 0.0.0.0, --readers, 'reader-a:8080', 'reader-b:8080']
+  reader-a:
+    <<: *default
+    command: [http_service.py, reader, --source, 'capture:8080', --state, /tmp/zlib-enabled, --ready, --bind, 0.0.0.0]
+  reader-b:
+    <<: *default
+    command: [http_service.py, reader, --source, 'capture:8080', --state, /tmp/zlib-enabled, --bind, 0.0.0.0]
+  client:
+    <<: *default
+    command: [demo.py, 'capture:8080', 'reader-a:8080', 'reader-b:8080']
+networks:
+  local:
+    internal: true
