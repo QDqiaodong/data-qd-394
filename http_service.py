@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +27,7 @@ from archive import (
     ArchiveLibrary,
     ArchiveReadFailure,
 )
+from redundancy import RedundancyUnavailable, ReplicaStore
 
 
 class ExportStream:
@@ -146,6 +148,18 @@ class Capture:
             return {'phase': 'idle'}
         return self.relocation.status()
 
+    def redundancy_status(self):
+        status = getattr(self.store, 'redundancy_status', None)
+        if status is None:
+            raise KeyError('/redundancy is only available in --replica-volumes mode')
+        return status()
+
+    def repair_redundancy(self):
+        repair = getattr(self.store, 'repair_redundancy', None)
+        if repair is None:
+            raise KeyError('/redundancy/repair is only available in --replica-volumes mode')
+        return repair()
+
     def activate(self, message):
         codec, generation = message.get('codec'), message.get('generation')
         if codec not in FORMATS or type(generation) is not int:
@@ -234,6 +248,8 @@ class Handler(BaseHTTPRequestHandler):
             code, data = 409, {'error': str(problem)}
         except ArchiveReadFailure as problem:
             code, data = 503, {'error': str(problem)}
+        except RedundancyUnavailable as problem:
+            code, data = 503, {'error': str(problem)}
         except (ValueError, RecursionError) as problem:
             code, data = 400, {'error': str(problem)}
         except sqlite3.Error:
@@ -298,6 +314,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if self.command == 'GET' and path == '/status':
                 return backend.store.status()
+            if self.command == 'GET' and path == '/redundancy':
+                return backend.redundancy_status()
+            if self.command == 'POST' and path == '/redundancy/repair':
+                return backend.repair_redundancy()
             if self.command == 'GET' and path == '/relocation':
                 return backend.relocation_status()
             if self.command == 'POST' and path == '/relocate':
@@ -336,6 +356,9 @@ def main():
     parser.add_argument('--db')
     parser.add_argument('--relocate-to', dest='relocate_to',
                         help='library path on the independent new volume used by online relocation')
+    parser.add_argument('--replica-volumes', nargs='+', default=None,
+                        metavar='VOLUME',
+                        help='enable three-volume waveform replication using exactly three distinct directories')
     parser.add_argument('--readers', nargs='*', default=[])
     parser.add_argument('--source')
     parser.add_argument('--state')
@@ -349,6 +372,16 @@ def main():
     parser.add_argument('--pending-blocks', type=int, default=None,
                         help='archive handoff local slot count N (1 <= N <= 64)')
     args = parser.parse_args()
+    replica_volumes = None
+    if args.replica_volumes is not None:
+        replica_volumes = []
+        for raw_volume in args.replica_volumes:
+            # Also tolerate a comma-separated single --replica-volumes=A,B,C.
+            replica_volumes.extend(part for part in raw_volume.split(',') if part)
+        replica_keys = [os.path.normcase(os.path.abspath(path)) for path in replica_volumes]
+        if len(replica_volumes) != 3 or len(set(replica_keys)) != 3:
+            parser.error('--replica-volumes requires exactly three distinct volume directories')
+
     if args.mode == 'archive':
         if not args.db:
             parser.error('archive needs --db')
@@ -357,7 +390,16 @@ def main():
         if not args.db:
             parser.error('capture needs --db')
         archive_mode = args.archive is not None or args.pending_blocks is not None
-        if archive_mode:
+        if replica_volumes is not None:
+            if archive_mode:
+                parser.error('--replica-volumes cannot combine with --archive/--pending-blocks')
+            if args.window_blocks is not None or args.pool_blocks is not None:
+                parser.error('--replica-volumes cannot combine with scrolling windows')
+            if args.relocate_to:
+                parser.error('--replica-volumes cannot combine with --relocate-to')
+            store = ReplicaStore(args.db, replica_volumes)
+            backend = Capture(store, args.readers)
+        elif archive_mode:
             if args.archive is None or args.pending_blocks is None:
                 parser.error('--archive and --pending-blocks must be provided together')
             if not 1 <= args.pending_blocks <= 64:

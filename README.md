@@ -46,6 +46,50 @@ python3 -B relocation_acceptance.py
 sh check.sh
 ```
 
+## Three-volume redundancy for local disk failure
+
+A capture station can keep sampling when one waveform volume is pulled and another is temporarily read-only by enabling three-volume mode:
+
+```sh
+python3 -B http_service.py capture \
+  --db /var/lib/waveform-control/blocks.sqlite \
+  --replica-volumes /var/lib/waveform/volumes/A /var/lib/waveform/volumes/B /var/lib/waveform/volumes/C \
+  --bind 0.0.0.0 --port 8080 \
+  --readers reader-a:8080 reader-b:8080
+```
+
+The three arguments must name three distinct volume directories. `--db` stays on the independent control disk and stores the encoding generation, original receipts and replica metadata; waveform bytes are stored only as immutable `<block-id>.wave` files in the three volume directories. The service never creates a missing replica-volume root: a pulled disk is represented by its directory being absent/unavailable. An empty control library starts the mode, and reopening with the same configuration recovers all receipts and replica bindings; a different volume configuration is rejected. Omitting `--replica-volumes` leaves the original single-library capture, activation, relocation, scrolling and archive behavior unchanged.
+
+Three-volume mode confirms at most 1024 distinct block IDs. A new ID after that limit receives `507`; retries of an already confirmed ID still return the original receipt. The existing block validation, hex sample API, codec/generation receipts and `/block/{id}` plus reader `/samples/{id}` routes are unchanged. Each successful confirmation binds the waveform, active codec and writer generation in one control-database transaction after the complete replica files have been atomically published. The same ID with the same waveform replays its original receipt; the same ID with different samples returns `409`; an unknown ID returns `404`; a confirmed block whose replicas are all temporarily unavailable returns `503`.
+
+In a fully writable three-volume setup each block is placed on two distinct volumes using balanced cyclic pairs. Two verified copies are sufficient to read every protected block after any one volume is pulled. If one volume is absent or read-only, writes skip that target and use the remaining writable volumes; as long as one volume is writable the new block is confirmed with at least one complete durable file copy. A forced restart in the same degraded topology recovers the receipt and can read the block from the surviving replica. If every volume is unwritable, a new ID returns `503` and no binding is committed.
+
+Redundancy state is exposed by:
+
+```sh
+curl -sS http://station:8080/redundancy
+# {"protected":true}
+# {"protected":false}
+```
+
+Any absent volume makes the result `false`. With all three roots attached, the endpoint verifies every confirmed block and returns `true` only when each block has at least two readable, checksum-valid replicas on distinct volumes, so pulling either one volume still leaves an original-address read.
+
+After disks are reattached and write permission is restored, the operator actively repairs lost protection:
+
+```sh
+curl -sS -X POST http://station:8080/redundancy/repair
+# 200 {"protected":true}
+```
+
+Repair checks that all three volumes are actually writable, copies missing complete replicas from a verified source, adopts complete files left by an interrupted pre-commit attempt, and records each copy binding atomically. It is idempotent when full protection already exists. If any volume is absent or not writable it returns `503` without changing protection. A repair interrupted by SIGKILL leaves all confirmed receipts and previously readable waveforms intact; reopening with the same arguments and calling repair again resumes from the committed copies.
+
+The black-box rehearsal below fills 1022 incompressible 4096-byte raw blocks and one zlib block, switches back to raw, pulls A while C is read-only and only B is writable, cold-starts and reads all previous blocks, confirms and force-restarts around new raw block `b`, checks the replay/409/503 protocol, reconnects and verifies the pre-repair `b` outage, repairs, checks the 10 MiB per-directory/accounted-footprint budget, and then cold-pulls A/B/C separately while the original reader reads the representative raw, zlib and `b` blocks:
+
+```sh
+python3 -B redundancy_acceptance.py
+python3 -B -m unittest -v test_redundancy.py
+```
+
 ## Scrolling capture window with frozen reviews
 
 A fixed-capacity local disk can run the capture service in scrolling mode by
