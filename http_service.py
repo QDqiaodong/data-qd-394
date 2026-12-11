@@ -19,6 +19,7 @@ from blocks import (
     decode,
     validate_id,
 )
+from aligned import AlignedStore
 from relocation import RelocationManager
 from archive import (
     ArchiveCaptureStore,
@@ -80,6 +81,10 @@ def request(address, path, body=None, timeout=4):
         return json.load(response)
 
 
+# Marks an optional paired-block field that was absent from the request.
+UNSET = object()
+
+
 class Reader:
     def __init__(self, source, state, ready=False):
         self.source = source
@@ -124,8 +129,12 @@ class Capture:
             return operation(self.store)
         return self.relocation.commit_write(operation)
 
-    def capture_block(self, block_id, samples_hex):
+    def capture_block(self, block_id, samples_hex, lane=UNSET, tick=UNSET):
         validate_id(block_id)
+        if lane is not UNSET or tick is not UNSET:
+            # Coordinate-bearing posts are only served by the --aligned store;
+            # every other deployment keeps the original request contract.
+            raise ValueError('lane/tick pairing requires the --aligned capture mode')
         if not isinstance(samples_hex, str):
             raise ValueError('expected hex samples')
         try:
@@ -208,8 +217,8 @@ class ArchiveCaptureBackend(Capture):
         # The store asks the coordinator to re-read verified archived blocks.
         store.archived_fetcher = coordinator.fetch_archived
 
-    def capture_block(self, block_id, samples_hex):
-        receipt = super().capture_block(block_id, samples_hex)
+    def capture_block(self, block_id, samples_hex, lane=UNSET, tick=UNSET):
+        receipt = super().capture_block(block_id, samples_hex, lane, tick)
         # Delivery is asynchronous and never part of confirmation; kick the
         # event-driven worker immediately (the dispatcher also rescans).
         self.coordinator.submit(block_id)
@@ -255,6 +264,39 @@ class RecoveryCapture(Capture):
 
     def restore_package(self, token, raw):
         return self._commit(lambda store: store.restore_package(token, raw))
+
+
+class AlignedCapture(Capture):
+    """Ordinary single-library capture with two-lane tick alignment."""
+
+    aligned_enabled = True
+
+    def capture_block(self, block_id, samples_hex, lane=UNSET, tick=UNSET):
+        if lane is UNSET and tick is UNSET:
+            # The original capture request shape keeps working unchanged.
+            return super().capture_block(block_id, samples_hex)
+        if lane is UNSET or tick is UNSET:
+            raise ValueError('paired block requires both lane and tick')
+        if not isinstance(samples_hex, str):
+            raise ValueError('expected hex samples')
+        try:
+            samples = bytes.fromhex(samples_hex)
+        except ValueError as error:
+            raise ValueError('expected hex samples') from error
+        return self._commit(
+            lambda store: store.capture_aligned(block_id, samples, lane, tick)
+        )
+
+    def put_clock(self, clock_id, message):
+        return self._commit(lambda store: store.put_clock(clock_id, message))
+
+    def activate_clock(self, clock_id, message):
+        return self._commit(lambda store: store.activate_clock(clock_id, message))
+
+    def aligned_window(self, request_path):
+        # Read-only snapshot; no write serialization is needed beyond the
+        # store's single read transaction.
+        return self.store.aligned_window(request_path)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -409,6 +451,17 @@ class Handler(BaseHTTPRequestHandler):
                 return backend.relocate(self.body())
             if self.command == 'GET' and path.startswith('/archive-status/'):
                 return backend.archive_status(path.removeprefix('/archive-status/'))
+            if getattr(backend, 'aligned_enabled', False):
+                route_path = self.path.split('?', 1)[0]
+                if self.command == 'PUT' and route_path.startswith('/clock/'):
+                    clock_id = route_path.removeprefix('/clock/')
+                    return backend.put_clock(clock_id, self.body(max_size=65536))
+                if (self.command == 'POST' and route_path.startswith('/clock/')
+                        and route_path.endswith('/activate')):
+                    clock_id = route_path[len('/clock/'):-len('/activate')]
+                    return backend.activate_clock(clock_id, self.body())
+                if self.command == 'GET' and route_path == '/aligned':
+                    return backend.aligned_window(self.path)
             if self.command == 'GET' and path.startswith('/export/'):
                 return backend.begin_export(path.removeprefix('/export/'))
             if self.command == 'GET' and path.startswith('/block/'):
@@ -426,9 +479,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise KeyError(path)
                 return backend.review_block(review_id, block_id)
             if self.command == 'POST' and path.startswith('/block/'):
-                payload = self.body()
+                payload = self.body(max_size=16384)
+                lane = payload['lane'] if 'lane' in payload else UNSET
+                tick = payload['tick'] if 'tick' in payload else UNSET
                 return backend.capture_block(
-                    path.removeprefix('/block/'), payload.get('samples')
+                    path.removeprefix('/block/'), payload.get('samples'), lane, tick
                 )
         raise KeyError(path)
 
@@ -458,6 +513,8 @@ def main():
                         help='archive handoff local slot count N (1 <= N <= 64)')
     parser.add_argument('--recovery-points', action='store_true',
                         help='enable bounded durable recovery points and /restore support')
+    parser.add_argument('--aligned', action='store_true',
+                        help='enable two-lane tick pairing, clock calibration and /aligned on the plain single library')
     args = parser.parse_args()
     replica_volumes = None
     if args.replica_volumes is not None:
@@ -477,7 +534,23 @@ def main():
         if not args.db:
             parser.error('capture needs --db')
         archive_mode = args.archive is not None or args.pending_blocks is not None
-        if args.recovery_points:
+        if args.aligned:
+            # Aligned pairing is the plain single SQLite/WAL deployment plus
+            # lane coordinates and clock state; every other topology keeps
+            # its own behaviour and must not share this flag.
+            if args.recovery_points:
+                parser.error('--aligned cannot combine with --recovery-points')
+            if replica_volumes is not None:
+                parser.error('--aligned cannot combine with --replica-volumes')
+            if archive_mode:
+                parser.error('--aligned cannot combine with --archive/--pending-blocks')
+            if args.window_blocks is not None or args.pool_blocks is not None:
+                parser.error('--aligned cannot combine with scrolling windows')
+            if args.relocate_to:
+                parser.error('--aligned cannot combine with --relocate-to')
+            store = AlignedStore(args.db)
+            backend = AlignedCapture(store, args.readers)
+        elif args.recovery_points:
             # Recovery-points mode is the plain single-library deployment plus
             # snapshots; it must stay mutually exclusive with every other
             # storage topology.

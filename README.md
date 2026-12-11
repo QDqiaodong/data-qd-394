@@ -366,3 +366,108 @@ long-prefix upload to prove it reopens empty:
 python3 -B recovery_acceptance.py
 python3 -B -m unittest -v test_recovery.py
 ```
+
+## Paired two-lane alignment on one shared clock
+
+Two instruments keep their own sampling sequence numbers. The ordinary
+`POST /block/{id}` and reader `/samples/{id}` endpoints only address one block
+at a time, so an operator cannot retrieve the two waveforms on one common
+clock. The plain single-library capture can opt into lane coordinates with
+`--aligned` (empty library first use, or reopening a library already stamped
+with the same configuration); the flag is mutually exclusive with relocation,
+three-volume replication, archive handoff, scrolling windows and recovery
+points, and every other deployment keeps its existing behaviour.
+
+```sh
+python3 -B http_service.py capture \
+  --db /var/lib/waveform/aligned.sqlite \
+  --aligned \
+  --bind 0.0.0.0 --port 8080 \
+  --readers reader-a:8080 reader-b:8080
+```
+
+The original `POST /block/{id}` body `{"samples":"<hex>"}` still confirms a
+block with the unchanged `{"generation":N,"codec":"raw|zlib"}` receipt. A
+paired confirmation adds `lane` (`"a"` or `"b"`) and `tick`, the local integer
+sequence number of the block's first signed-16 sample; the block's samples
+are the contiguous local interval `[tick, tick + samples - 1]` inside
+`0..2^31-1`. Same-lane intervals must be disjoint and at most **8192
+tick-bearing blocks** are confirmed per library. Re-posting the same block
+number replays its receipt only when waveform **and** coordinates are
+identical; different content, different coordinates or a same-lane interval
+overlap return `409`; malformed fields return `400`; a new tick-bearing block
+past the cap returns `507`. Paired blocks live in the same `blocks` table, so
+`GET /block/{id}` and the old reader `GET /samples/{id}` return the original
+encoded samples and writer generation exactly as before (including zlib
+blocks after the ordinary capability-gated codec rollout).
+
+A calibration is registered as one pending candidate:
+
+```sh
+curl -sS -X PUT http://station:8080/clock/cal-20261211-01 \
+  -H 'Content-Type: application/json' \
+  -d '{"a":[[0,0],[4192256,-2]],"b":[[0,0],[4192256,-1]]}'
+# 200 {"clock":"cal-20261211-01"}
+```
+
+Clock numbers follow the block ID rule; `0` is the reserved starting
+calibration with zero offsets on both lanes. Each lane has 1–8 segments
+`[start, offset]`: the first start is `0`, later starts are strictly
+increasing within `0..2^31-1`, and offsets are integers in `[-65536,65536]`.
+Segment *k* translates local indices in `[start_k, start_{k+1})` (the last
+segment to the end of the local space) onto the public clock by adding its
+offset. A rollback can map several same-lane samples to one public position;
+the sample with the largest local index wins. Re-registering the current or
+pending number with the same configuration is an idempotent retry; a changed
+configuration returns `409`; any other legal new number replaces the single
+pending candidate and displaced numbers become reusable.
+
+A candidate becomes current only after its window is proven complete on both
+lanes in one serialized transaction:
+
+```sh
+curl -sS -X POST http://station:8080/clock/cal-20261211-01/activate \
+  -H 'Content-Type: application/json' \
+  -d '{"start":4194299,"count":6}'
+# 200 {"clock":"cal-20261211-01"}
+```
+
+`S` and the last point `S+N-1` must lie in `0..2^31-1` and `1 ≤ N ≤ 128`.
+A missing point on either lane returns `409 {"error":"gap"}` with both the
+current and candidate unchanged; an unknown candidate number returns `404`;
+retrying the active number with a legal window replays its success. Confirmed
+blocks, the pending candidate and the current clock all survive a forced
+restart.
+
+Readers fetch one complete paired public window under the current calibration:
+
+```sh
+curl -sS 'http://station:8080/aligned?start=4194299&count=6'
+# {"clock":"cal-20261211-01","a":"<4N hex chars>","b":"<4N hex chars>"}
+```
+
+Each lane's hex is the decoded little-endian signed-16 sample bytes ordered by
+public index (so zlib-stored blocks are transparently decompressed and
+checksum-verified). Invalid window parameters return `400`; an uncovered
+window returns the same `409 {"error":"gap"}` as activation. Reads use one
+SQLite snapshot per request, so capture commits, calibration activation and
+window delivery are a single total order and every response belongs wholly
+to one calibration generation; windows covered under two successive
+calibrations keep succeeding during continued capture.
+
+The black-box rehearsal confirms 2048 contiguous 4096-byte raw blocks per lane,
+registers a candidate that rolls each last block back by two (lane a) and one
+(lane b) sample, exercises the tail six-point window, completes lane a with a
+zlib suffix and proves the gap activation while lane b is missing,
+SIGKILL-restarts, completes lane b's zlib suffix and activates the original
+candidate number under concurrent writes and reads, verifies the
+latest-local-sample overlap tie-break, lane separation, every original block
+receipt and the old reader path, then force-restarts again and asserts the
+capture process `rchar` stays at or below 14 MiB from cold start through the
+first complete aligned window:
+
+```sh
+python3 -B aligned_acceptance.py
+python3 -B -m unittest -v test_aligned.py
+```
+
