@@ -264,3 +264,105 @@ reader read:
 python3 -B archive_acceptance.py
 python3 -B -m unittest -v test_archive.py
 ```
+
+## Recovery points for a replaceable capture station
+
+After a settings switch makes a captured waveform set unusable, the source
+station can keep sampling while an independent replacement station restores a
+consistent historical point and continues capturing from that state. Enable
+the feature on a capture library with `--recovery-points`:
+
+```sh
+python3 -B http_service.py capture \
+  --db /var/lib/waveform/recovery/blocks.sqlite \
+  --recovery-points \
+  --bind 0.0.0.0 --port 8080 \
+  --readers reader-a:8080 reader-b:8080
+```
+
+The flag enables the ordinary single SQLite/WAL library unchanged (same
+`POST /block/{id}` receipts, `GET /block/{id}` objects, reader `/samples/{id}`
+and the zlib activation gate). It only adds bounded snapshots: at most **8192
+distinct block IDs** may be confirmed per library and at most **8 recovery
+points** may be established. A new block ID or a new recovery-point number
+past its limit returns `507`; retries of an existing block ID keep the
+original receipt/`409` conflict semantics, and re-posting an existing
+recovery-point number returns its original description even after a forced
+restart. The flag is accepted only on an empty library or when reopening a
+library already stamped with the same recovery configuration, and cannot be
+combined with `--relocate-to`, `--window-blocks/--pool-blocks`,
+`--archive/--pending-blocks` or `--replica-volumes`. Omitting the flag leaves
+the original deployment and all other modes unchanged.
+
+A recovery point is created with an empty body. Its number follows the block
+ID rule (`[A-Za-z0-9_-]{1,40}`):
+
+```sh
+curl -sS -X POST http://station:8080/recovery-point/rp-20261211-01
+# 200 {"id":"rp-20261211-01","token":"3f9a...32 lowercase hex...","generation":1,"codec":"zlib","count":2049}
+```
+
+The `token` is a random 128-bit, cross-library unique 32-character lowercase
+hex identifier. Inside one write transaction the endpoint snapshots every
+confirmed block in first-confirmation order together with the active write
+setting, so the package's blocks and descriptor `generation`/`codec` describe
+one serialization instant between the request and the confirmation. The
+complete package is stored verbatim. `GET /recovery-point/{id}` returns that
+same package as UTF-8 NDJSON with a `Content-Length` and at most 80 MiB: the
+first line is the descriptor above, every following line is the original
+`GET /block/{id}` object plus its `id`; each line ends with LF, block IDs are
+unique and the line count equals `count`. An unknown point returns `404`.
+A download whose success headers were sent is served from the stored snapshot
+in memory; pausing its body never holds a database transaction, and later
+captures or setting switches do not alter the stored point.
+
+A fresh replacement station is started with the same `--recovery-points`
+flag and receives the whole package:
+
+```sh
+python3 -B http_service.py capture \
+  --db /var/lib/waveform/replacement/blocks.sqlite \
+  --recovery-points \
+  --bind 0.0.0.0 --port 8081
+
+curl -sS -X PUT --data-binary @rp-20261211-01.ndjson \
+  http://replacement:8081/restore/3f9a...32-hex-token
+# 200 {"id":"rp-20261211-01","token":"...","generation":1,"codec":"zlib","count":2049}
+```
+
+Only a never-used library (no confirmed block, still the default
+`generation=0/raw` setting, no recovery point and no prior restore) accepts
+a package. Missing or malformed NDJSON, a failed waveform/size/checksum
+verification, or a block whose write generation is above the descriptor
+generation returns `400`; a path token that differs from the package's
+descriptor token returns `409`. All validation finishes before any write and
+the blocks plus the descriptor write setting are applied in one transaction,
+so a rejection, a race with a concurrently confirmed block (for example a
+`resident` block confirmed while an upload's tail is still held) or a kill
+mid-upload leaves the target exactly as it was. After a successful restore the
+ordinary read endpoints serve the original raw and zlib waveforms with their
+original write generations, same-ID re-captures replay the original receipts,
+and new IDs are encoded with the restored setting generation. A byte-identical
+package may be re-sent and returns the original descriptor while preserving
+every capture and setting switch made after the restore; any other valid
+package returns `409`. Forced restarts on either station preserve the source
+recovery points and the replacement's restored state.
+
+The black-box rehearsal runs real subprocesses: it confirms 2048
+incompressible 4096-byte raw blocks, activates zlib and confirms one block,
+creates the point, switches back to raw and writes one new number, pauses the
+package download after its headers, confirms 1024 more raw blocks while
+asserting every receipt within two seconds and the source directory's total
+logical `*-wal` size at most 6 MiB after each receipt, interrupts the download
+and SIGKILLs the source to prove the reopened point still holds the old zlib
+snapshot without later blocks, restores the package into a fresh station and
+verifies every waveform/receipt plus the restored zlib generation, restarts
+the replacement, exercises identical/conflicting re-uploads and malformed
+packages, holds an upload tail across a `resident` capture (expecting 409 and
+`resident` readable with package blocks absent), and kills a replacement mid
+long-prefix upload to prove it reopens empty:
+
+```sh
+python3 -B recovery_acceptance.py
+python3 -B -m unittest -v test_recovery.py
+```

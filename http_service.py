@@ -28,14 +28,16 @@ from archive import (
     ArchiveReadFailure,
 )
 from redundancy import RedundancyUnavailable, ReplicaStore
+from recovery import MAX_PACKAGE_BYTES, RecoveryStore
 
 
 class ExportStream:
     """A frozen NDJSON review export streamed after its headers are sent."""
 
+    content_type = 'application/x-ndjson; charset=utf-8'
+
     def __init__(self, review_id, payload, on_done):
         self.review_id = review_id
-        self.content_type = 'application/x-ndjson; charset=utf-8'
         self._payload = payload
         self._on_done = on_done
 
@@ -49,6 +51,26 @@ class ExportStream:
 
     def finish(self):
         self._on_done(self.review_id)
+
+
+class RecoveryPackageStream:
+    """A stored recovery NDJSON package served after its success headers."""
+
+    content_type = 'application/x-ndjson; charset=utf-8'
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    def send(self, write):
+        # The complete package was snapshotted (and for source recovery points
+        # stored verbatim) before headers; pausing the client never holds a
+        # database transaction or a store lock.
+        view = memoryview(self._payload)
+        for offset in range(0, len(view), 65536):
+            write(view[offset:offset + 65536])
+
+    def finish(self):
+        pass
 
 
 def request(address, path, body=None, timeout=4):
@@ -220,6 +242,21 @@ class ArchiveServerBackend:
         pass
 
 
+class RecoveryCapture(Capture):
+    """Capture running with ``--recovery-points``."""
+
+    recovery_enabled = True
+
+    def create_recovery_point(self, recovery_id):
+        return self._commit(lambda store: store.create_recovery_point(recovery_id))
+
+    def recovery_package(self, recovery_id):
+        return RecoveryPackageStream(self._store.get_recovery_package(recovery_id))
+
+    def restore_package(self, token, raw):
+        return self._commit(lambda store: store.restore_package(token, raw))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -259,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
             if hasattr(problem, 'close'):
                 problem.close()
             data = {'error': 'upstream block not found' if code == 404 else 'upstream unavailable'}
-        if isinstance(data, ExportStream):
+        if isinstance(data, (ExportStream, RecoveryPackageStream)):
             stream = data
             body = stream._payload
             self.send_response(code)
@@ -291,6 +328,38 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('request must be an object')
         return obj
 
+    def raw_body(self, max_size):
+        """Read exactly the declared raw body, bounded and fully materialized.
+
+        A short read (peer closed mid-upload) is a 400; callers parse and
+        validate before touching the database, so an interrupted upload leaves
+        the target library untouched.
+        """
+        try:
+            size = int(self.headers.get('Content-Length', 0))
+        except (TypeError, ValueError) as error:
+            raise ValueError('invalid request size') from error
+        if not isinstance(size, int) or size <= 0 or size > max_size:
+            raise ValueError('invalid request size')
+        body = self.rfile.read(size)
+        if len(body) != size:
+            raise ValueError('request body is incomplete')
+        return body
+
+    def discard_small_body(self, max_size=65536):
+        """Consume an optional small request body so keep-alive stays framed.
+
+        Recovery-point creation is contracted to an empty body; clients that
+        nevertheless send a tiny JSON object are tolerated rather than leaving
+        unread bytes on the connection.
+        """
+        try:
+            size = int(self.headers.get('Content-Length', 0))
+        except (TypeError, ValueError):
+            return
+        if 0 < size <= max_size:
+            self.rfile.read(size)
+
     def route(self):
         backend = self.server.backend
         path = self.path
@@ -314,6 +383,22 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if self.command == 'GET' and path == '/status':
                 return backend.store.status()
+            if getattr(backend, 'recovery_enabled', False):
+                if self.command == 'POST' and path.startswith('/recovery-point/'):
+                    # The contract is an empty body; do not run the JSON body
+                    # parser (which rejects Content-Length: 0).
+                    self.discard_small_body()
+                    return backend.create_recovery_point(
+                        path.removeprefix('/recovery-point/')
+                    )
+                if self.command == 'GET' and path.startswith('/recovery-point/'):
+                    return backend.recovery_package(
+                        path.removeprefix('/recovery-point/')
+                    )
+                if self.command == 'PUT' and path.startswith('/restore/'):
+                    token = path.removeprefix('/restore/')
+                    package = self.raw_body(MAX_PACKAGE_BYTES)
+                    return backend.restore_package(token, package)
             if self.command == 'GET' and path == '/redundancy':
                 return backend.redundancy_status()
             if self.command == 'POST' and path == '/redundancy/repair':
@@ -371,6 +456,8 @@ def main():
                         help='long-term archive base URL, e.g. http://127.0.0.1:8090')
     parser.add_argument('--pending-blocks', type=int, default=None,
                         help='archive handoff local slot count N (1 <= N <= 64)')
+    parser.add_argument('--recovery-points', action='store_true',
+                        help='enable bounded durable recovery points and /restore support')
     args = parser.parse_args()
     replica_volumes = None
     if args.replica_volumes is not None:
@@ -390,7 +477,21 @@ def main():
         if not args.db:
             parser.error('capture needs --db')
         archive_mode = args.archive is not None or args.pending_blocks is not None
-        if replica_volumes is not None:
+        if args.recovery_points:
+            # Recovery-points mode is the plain single-library deployment plus
+            # snapshots; it must stay mutually exclusive with every other
+            # storage topology.
+            if replica_volumes is not None:
+                parser.error('--recovery-points cannot combine with --replica-volumes')
+            if archive_mode:
+                parser.error('--recovery-points cannot combine with --archive/--pending-blocks')
+            if args.window_blocks is not None or args.pool_blocks is not None:
+                parser.error('--recovery-points cannot combine with scrolling windows')
+            if args.relocate_to:
+                parser.error('--recovery-points cannot combine with --relocate-to')
+            store = RecoveryStore(args.db)
+            backend = RecoveryCapture(store, args.readers)
+        elif replica_volumes is not None:
             if archive_mode:
                 parser.error('--replica-volumes cannot combine with --archive/--pending-blocks')
             if args.window_blocks is not None or args.pool_blocks is not None:
